@@ -1,3 +1,3 @@
+#!/bin/bash
 gcc ./src/main.c -o hum
-mv hum ./bin
-./bin/hum
+sudo mv hum /usr/local/bin/
