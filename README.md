@@ -1,7 +1,2 @@
-A TRULY SERIOUS, OPINIONATED, SIMPLE AND GOONABLE LINUX CODE EDITOR
-                                           -- by xsidersdev
---------------------------------------------------------------------
-
-Made in C
-Open source because why not?
-/////////////////////////
+-A LINUX CODE EDITOR MADE IN C
+-TO USE IT, RUN ./run.sh
