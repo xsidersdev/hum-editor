@@ -8,6 +8,9 @@
  * Ctrl+Q  quit
  * Ctrl+A  select all (type / Backspace / Delete replaces it)
  * Ctrl+Left/Right  jump by word, Ctrl+Up/Down  jump 5 lines
+ * Ctrl+C  copy (selection, or current line)   Ctrl+X  cut   Ctrl+V  paste
+ *         copies also go to the system clipboard (OSC 52); to paste from the
+ *         system clipboard use your terminal's paste (Ctrl+Shift+V)
  */
 
 #define _DEFAULT_SOURCE
@@ -39,7 +42,9 @@ enum Key {
     CTRL_LEFT,
     CTRL_RIGHT,
     CTRL_UP,
-    CTRL_DOWN
+    CTRL_DOWN,
+    PASTE_START,
+    PASTE_END
 };
 
 typedef struct {
@@ -61,6 +66,9 @@ static struct {
     char *filename;
     int dirty;
     int sel;              /* 1 = everything selected */
+    char *clip;           /* internal clipboard */
+    size_t cliplen;
+    int clip_line;        /* clipboard holds one whole line (ends with \n) */
     char status[128];
     struct termios orig;
 } E;
@@ -72,7 +80,7 @@ static void out(const char *s, size_t n) {
 }
 
 static void disable_raw(void) {
-    out("\x1b[?1049l\x1b[?25h", 14);
+    out("\x1b[?2004l\x1b[?1049l\x1b[?25h", 22);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig);
 }
 
@@ -95,7 +103,7 @@ static void enable_raw(void) {
     raw.c_cc[VTIME] = 1;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) die("tcsetattr");
 
-    out("\x1b[?1049h", 8); /* alternate screen */
+    out("\x1b[?1049h\x1b[?2004h", 16); /* alternate screen */
 }
 
 static void update_size(void) {
@@ -125,6 +133,14 @@ static int read_key(void) {
     if (seq[0] == '[') {
         if (seq[1] >= '0' && seq[1] <= '9') {
             if (read(STDIN_FILENO, &seq[2], 1) != 1) return '\x1b';
+            if (seq[1] == '2' && seq[2] == '0') {
+                char d, t;
+                if (read(STDIN_FILENO, &d, 1) != 1) return '\x1b';
+                if (read(STDIN_FILENO, &t, 1) != 1) return '\x1b';
+                if (t == '~' && d == '0') return PASTE_START;
+                if (t == '~' && d == '1') return PASTE_END;
+                return '\x1b';
+            }
             if (seq[2] == '~') {
                 switch (seq[1]) {
                     case '1': case '7': return HOME_KEY;
@@ -483,6 +499,121 @@ static void refresh(void) {
 
 /* ---------- input ---------- */
 
+/* ---------- clipboard ---------- */
+
+static void osc52_copy(const char *s, size_t n) {
+    static const char b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *o = malloc(4 * ((n + 2) / 3) + 16);
+    if (!o) return;
+    size_t k = 0;
+    memcpy(o, "\x1b]52;c;", 7);
+    k = 7;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)(unsigned char)s[i] << 16;
+        if (i + 1 < n) v |= (unsigned)(unsigned char)s[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned)(unsigned char)s[i + 2];
+        o[k++] = b64[(v >> 18) & 63];
+        o[k++] = b64[(v >> 12) & 63];
+        o[k++] = (i + 1 < n) ? b64[(v >> 6) & 63] : '=';
+        o[k++] = (i + 2 < n) ? b64[v & 63] : '=';
+    }
+    o[k++] = '\x07';
+    out(o, k);
+    free(o);
+}
+
+static void set_clip(const char *s, size_t n, int is_line) {
+    free(E.clip);
+    E.clip = malloc(n + 1);
+    if (!E.clip) {
+        E.cliplen = 0;
+        return;
+    }
+    memcpy(E.clip, s, n);
+    E.clip[n] = '\0';
+    E.cliplen = n;
+    E.clip_line = is_line;
+    osc52_copy(s, n);
+}
+
+static void delete_line(void) {
+    if (E.numrows == 1) {
+        E.row[0].len = 0;
+        E.row[0].s[0] = '\0';
+    } else {
+        row_free_at(E.cy);
+        if (E.cy >= E.numrows) E.cy = E.numrows - 1;
+    }
+    E.cx = 0;
+    E.dirty = 1;
+}
+
+/* Ctrl+C / Ctrl+X: copies the selection (all text) or, with no selection,
+   the current line */
+static void do_copy(int cut) {
+    if (E.sel) {
+        size_t n = 0;
+        for (int i = 0; i < E.numrows; i++) n += E.row[i].len + 1;
+        char *t = malloc(n + 1);
+        if (!t) return;
+        size_t k = 0;
+        for (int i = 0; i < E.numrows; i++) {
+            memcpy(&t[k], E.row[i].s, E.row[i].len);
+            k += E.row[i].len;
+            if (i < E.numrows - 1) t[k++] = '\n';
+        }
+        set_clip(t, k, 0);
+        free(t);
+        if (cut) clear_all();
+    } else {
+        Row *r = &E.row[E.cy];
+        char *t = malloc(r->len + 2);
+        if (!t) return;
+        memcpy(t, r->s, r->len);
+        t[r->len] = '\n';
+        set_clip(t, r->len + 1, 1);
+        free(t);
+        if (cut) delete_line();
+    }
+    snprintf(E.status, sizeof E.status, cut ? "Cut" : "Copied");
+}
+
+static void paste_byte(int c, int *prev_cr) {
+    if (c == '\n' && *prev_cr) {
+        *prev_cr = 0;
+        return;
+    }
+    *prev_cr = (c == '\r');
+    if (c == '\r' || c == '\n') insert_newline();
+    else if (c == '\t') insert_tab();
+    else if (c >= 32 && c != 127 && c < 256) insert_char(c);
+}
+
+/* Ctrl+V: paste the internal clipboard */
+static void do_paste(void) {
+    if (!E.clip) return;
+    if (E.clip_line) {
+        /* a copied line goes in above the current line */
+        row_insert(E.cy, E.clip, (int)E.cliplen - 1);
+        E.cy++;
+        E.dirty = 1;
+        return;
+    }
+    int prev_cr = 0;
+    for (size_t i = 0; i < E.cliplen; i++) paste_byte((unsigned char)E.clip[i], &prev_cr);
+}
+
+/* text pasted by the terminal (Ctrl+Shift+V) arrives between ESC[200~ and ESC[201~ */
+static void paste_from_terminal(void) {
+    int prev_cr = 0;
+    for (;;) {
+        int c = read_key();
+        if (c == PASTE_END) break;
+        paste_byte(c, &prev_cr);
+    }
+}
+
 static void process_key(void) {
     int c = read_key();
     E.status[0] = '\0';
@@ -494,6 +625,14 @@ static void process_key(void) {
             case CTRL_KEY('q'):
             case CTRL_KEY('s'):
             case CTRL_KEY('a'):
+            case CTRL_KEY('c'):
+            case CTRL_KEY('x'):
+                break;
+            case CTRL_KEY('v'):
+                if (E.clip) clear_all();
+                break;
+            case PASTE_START:
+                clear_all();
                 break;
             case BACKSPACE:
             case CTRL_KEY('h'):
@@ -520,6 +659,18 @@ static void process_key(void) {
         case CTRL_KEY('a'):
             E.sel = 1;
             snprintf(E.status, sizeof E.status, "All selected");
+            break;
+        case CTRL_KEY('c'):
+            do_copy(0);
+            break;
+        case CTRL_KEY('x'):
+            do_copy(1);
+            break;
+        case CTRL_KEY('v'):
+            do_paste();
+            break;
+        case PASTE_START:
+            paste_from_terminal();
             break;
         case '\x1b':
             break;
