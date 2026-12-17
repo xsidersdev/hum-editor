@@ -1,18 +1,3 @@
-/*
- * HUM EDITOR - minimal terminal code editor
- *
- * Build:  gcc -O2 -Wall -o hum hum.c
- * Usage:  ./hum [file]
- *
- * Ctrl+S  save
- * Ctrl+Q  quit
- * Ctrl+A  select all (type / Backspace / Delete replaces it)
- * Ctrl+Left/Right  jump by word, Ctrl+Up/Down  jump 5 lines
- * Ctrl+C  copy (selection, or current line)   Ctrl+X  cut   Ctrl+V  paste
- *         copies also go to the system clipboard (OSC 52); to paste from the
- *         system clipboard use your terminal's paste (Ctrl+Shift+V)
- */
-
 #define _DEFAULT_SOURCE
 #include <ctype.h>
 #include <errno.h>
@@ -27,6 +12,11 @@
 #define TAB_STOP 4
 #define TITLE "HUM EDITOR"
 #define FAST_LINES 5
+
+#define COL_RED     "31"
+#define COL_YELLOW  "33"
+#define COL_BLUE    "34"
+#define COL_GRAY    "90"
 
 enum Key {
     BACKSPACE = 127,
@@ -58,25 +48,23 @@ typedef struct {
 } Buf;
 
 static struct {
-    int cx, cy;           /* cursor: byte index in row, row index */
-    int rowoff, coloff;   /* scroll offsets (rows, display columns) */
-    int rows, cols;       /* terminal size */
+    int cx, cy;
+    int rowoff, coloff;
+    int rows, cols;
     int numrows;
     Row *row;
     char *filename;
     int dirty;
-    int sel;              /* 1 = everything selected */
-    char *clip;           /* internal clipboard */
+    int sel;
+    char *clip;
     size_t cliplen;
-    int clip_line;        /* clipboard holds one whole line (ends with \n) */
+    int clip_line;
     char status[128];
     struct termios orig;
 } E;
 
-/* ---------- terminal ---------- */
-
 static void out(const char *s, size_t n) {
-    if (write(STDOUT_FILENO, s, n) < 0) { /* ignore */ }
+    if (write(STDOUT_FILENO, s, n) < 0) {  }
 }
 
 static void disable_raw(void) {
@@ -95,7 +83,7 @@ static void enable_raw(void) {
     atexit(disable_raw);
 
     struct termios raw = E.orig;
-    raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON); /* IXON: frees Ctrl+S / Ctrl+Q */
+    raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     raw.c_oflag &= ~(OPOST);
     raw.c_cflag |= (CS8);
     raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
@@ -103,7 +91,7 @@ static void enable_raw(void) {
     raw.c_cc[VTIME] = 1;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) die("tcsetattr");
 
-    out("\x1b[?1049h\x1b[?2004h", 16); /* alternate screen */
+    out("\x1b[?1049h\x1b[?2004h", 16);
 }
 
 static void update_size(void) {
@@ -150,7 +138,6 @@ static int read_key(void) {
                     case '6': return PAGE_DOWN;
                 }
             } else if (seq[2] == ';') {
-                /* xterm style: ESC [ 1 ; <mod> <A-D>, mod 5 = Ctrl */
                 char mod, fin;
                 if (read(STDIN_FILENO, &mod, 1) != 1) return '\x1b';
                 if (read(STDIN_FILENO, &fin, 1) != 1) return '\x1b';
@@ -162,7 +149,6 @@ static int read_key(void) {
                     case 'D': return ctrl ? CTRL_LEFT : ARROW_LEFT;
                 }
             } else if (seq[1] == '5') {
-                /* rxvt style: ESC [ 5 <A-D> */
                 switch (seq[2]) {
                     case 'A': return CTRL_UP;
                     case 'B': return CTRL_DOWN;
@@ -188,8 +174,6 @@ static int read_key(void) {
     }
     return '\x1b';
 }
-
-/* ---------- text buffer ---------- */
 
 static int is_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
 
@@ -270,8 +254,6 @@ static void delete_back(void) {
     E.dirty = 1;
 }
 
-/* ---------- cursor ---------- */
-
 static void snap_cx(void) {
     Row *r = &E.row[E.cy];
     if (E.cx > r->len) E.cx = r->len;
@@ -351,7 +333,6 @@ static void clear_all(void) {
     E.dirty = 1;
 }
 
-/* display column of byte index cx in row r (handles tabs and UTF-8) */
 static int row_rx(Row *r, int cx) {
     int col = 0;
     for (int i = 0; i < cx && i < r->len;) {
@@ -366,8 +347,6 @@ static int row_rx(Row *r, int cx) {
     }
     return col;
 }
-
-/* ---------- file ---------- */
 
 static void open_file(const char *name) {
     free(E.filename);
@@ -411,8 +390,6 @@ static void save_file(void) {
     snprintf(E.status, sizeof E.status, "Saved (%zu bytes)", total);
 }
 
-/* ---------- drawing ---------- */
-
 static void buf_add(Buf *b, const char *s, int len) {
     char *n = realloc(b->b, b->len + len);
     if (!n) die("realloc");
@@ -421,8 +398,138 @@ static void buf_add(Buf *b, const char *s, int len) {
     b->len += len;
 }
 
+enum { C_NONE, C_KEYWORD, C_IDENT, C_VALUE, C_COMMENT };
+
+static const char *color_seq[] = {
+    "\x1b[39m",
+    "\x1b[" COL_RED "m",
+    "\x1b[" COL_YELLOW "m",
+    "\x1b[" COL_BLUE "m",
+    "\x1b[" COL_GRAY "m",
+};
+
+static const char *keywords[] = {
+    "fn", "struct", "const", "enum",
+    "let", "mut", "pub", "impl", "trait", "type", "use", "mod", "static",
+    "if", "else", "match", "for", "while", "loop", "return", "break",
+    "continue", "in", "as", "unsafe", "async", "await", "move", "where",
+    "union", "typedef", "switch", "case", "default", "do", "goto",
+    "sizeof", "extern", "volatile", "void", "int", "char", "float",
+    "double", "long", "short", "unsigned", "signed", "self", "Self",
+    NULL
+};
+
+static const char *value_words[] = {
+    "true", "false", "null", "NULL", "nil", "None", "True", "False", NULL
+};
+
+static unsigned char *hl;
+static int hlcap;
+
+static int is_ident_char(unsigned char c) {
+    return isalnum(c) || c == '_' || c >= 128;
+}
+
+static int in_list(const char **list, const char *w, int n) {
+    for (int i = 0; list[i]; i++)
+        if ((int)strlen(list[i]) == n && memcmp(list[i], w, n) == 0) return 1;
+    return 0;
+}
+
+static void highlight_row(Row *r, int *in_block) {
+    if (r->len + 1 > hlcap) {
+        hlcap = r->len + 64;
+        hl = realloc(hl, hlcap);
+        if (!hl) die("realloc");
+    }
+    memset(hl, C_NONE, r->len);
+
+    const char *s = r->s;
+    int len = r->len, i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+
+        if (*in_block) {
+            int st = i;
+            while (i < len && !(s[i] == '*' && i + 1 < len && s[i + 1] == '/')) i++;
+            if (i < len) {
+                i += 2;
+                *in_block = 0;
+            }
+            memset(hl + st, C_COMMENT, i - st);
+            continue;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            memset(hl + i, C_COMMENT, len - i);
+            break;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            *in_block = 1;
+            hl[i] = hl[i + 1] = C_COMMENT;
+            i += 2;
+            continue;
+        }
+        if (c == '"') {
+            int j = i + 1;
+            while (j < len && s[j] != '"') {
+                if (s[j] == '\\') j++;
+                j++;
+            }
+            if (j < len) j++;
+            if (j > len) j = len;
+            memset(hl + i, C_VALUE, j - i);
+            i = j;
+            continue;
+        }
+        if (c == '\'') {
+            int j = i + 1, end = -1;
+            if (j < len && s[j] == '\\') {
+                for (int k = j + 1; k < len && k <= j + 10; k++)
+                    if (s[k] == '\'') { end = k; break; }
+            } else if (j < len) {
+                j++;
+                while (j < len && is_cont((unsigned char)s[j])) j++;
+                if (j < len && s[j] == '\'') end = j;
+            }
+            if (end >= 0) {
+                memset(hl + i, C_VALUE, end - i + 1);
+                i = end + 1;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (isdigit(c) && (i == 0 || !is_ident_char((unsigned char)s[i - 1]))) {
+            int j = i;
+            while (j < len && (isalnum((unsigned char)s[j]) || s[j] == '_' ||
+                               (s[j] == '.' && j + 1 < len && isdigit((unsigned char)s[j + 1]))))
+                j++;
+            memset(hl + i, C_VALUE, j - i);
+            i = j;
+            continue;
+        }
+        if (isalpha(c) || c == '_' || c >= 128) {
+            int j = i;
+            while (j < len && is_ident_char((unsigned char)s[j])) j++;
+            int color = C_IDENT;
+            if (in_list(keywords, s + i, j - i)) color = C_KEYWORD;
+            else if (in_list(value_words, s + i, j - i)) color = C_VALUE;
+            memset(hl + i, color, j - i);
+            i = j;
+            continue;
+        }
+        i++;
+    }
+}
+
+static void set_color(Buf *b, int *cur, int want) {
+    if (*cur == want) return;
+    buf_add(b, color_seq[want], (int)strlen(color_seq[want]));
+    *cur = want;
+}
+
 static void draw_row(Buf *b, Row *r) {
-    int col = 0;
+    int col = 0, cur = C_NONE;
     for (int i = 0; i < r->len;) {
         unsigned char c = (unsigned char)r->s[i];
         if (c == '\t') {
@@ -434,6 +541,7 @@ static void draw_row(Buf *b, Row *r) {
             int n = 1;
             while (i + n < r->len && is_cont((unsigned char)r->s[i + n])) n++;
             if (col >= E.coloff && col < E.coloff + E.cols) {
+                set_color(b, &cur, hl[i]);
                 if (c < 32) buf_add(b, "?", 1);
                 else buf_add(b, &r->s[i], n);
             }
@@ -441,6 +549,7 @@ static void draw_row(Buf *b, Row *r) {
             i += n;
         }
     }
+    set_color(b, &cur, C_NONE);
 }
 
 static void refresh(void) {
@@ -457,7 +566,6 @@ static void refresh(void) {
     Buf b = {NULL, 0};
     buf_add(&b, "\x1b[?25l\x1b[H", 9);
 
-    /* header: HUM EDITOR */
     buf_add(&b, "\x1b[7m", 4);
     int tl = (int)strlen(TITLE);
     int pad = (E.cols - tl) / 2;
@@ -467,10 +575,12 @@ static void refresh(void) {
     for (int i = pad + tl; i < E.cols; i++) buf_add(&b, " ", 1);
     buf_add(&b, "\x1b[m\r\n", 5);
 
-    /* text */
+    int in_block = 0;
+    for (int k = 0; k < E.rowoff && k < E.numrows; k++) highlight_row(&E.row[k], &in_block);
     for (int y = 0; y < text_rows; y++) {
         int fr = y + E.rowoff;
         if (fr < E.numrows) {
+            highlight_row(&E.row[fr], &in_block);
             if (E.sel) buf_add(&b, "\x1b[7m", 4);
             draw_row(&b, &E.row[fr]);
             if (E.sel && E.row[fr].len == 0) buf_add(&b, " ", 1);
@@ -479,7 +589,6 @@ static void refresh(void) {
         buf_add(&b, "\x1b[K\r\n", 5);
     }
 
-    /* footer: file name + status */
     char foot[512];
     int fl = snprintf(foot, sizeof foot, " %s%s  %s",
                       E.filename, E.dirty ? " [+]" : "", E.status);
@@ -496,10 +605,6 @@ static void refresh(void) {
     out(b.b, b.len);
     free(b.b);
 }
-
-/* ---------- input ---------- */
-
-/* ---------- clipboard ---------- */
 
 static void osc52_copy(const char *s, size_t n) {
     static const char b64[] =
@@ -549,8 +654,6 @@ static void delete_line(void) {
     E.dirty = 1;
 }
 
-/* Ctrl+C / Ctrl+X: copies the selection (all text) or, with no selection,
-   the current line */
 static void do_copy(int cut) {
     if (E.sel) {
         size_t n = 0;
@@ -590,11 +693,9 @@ static void paste_byte(int c, int *prev_cr) {
     else if (c >= 32 && c != 127 && c < 256) insert_char(c);
 }
 
-/* Ctrl+V: paste the internal clipboard */
 static void do_paste(void) {
     if (!E.clip) return;
     if (E.clip_line) {
-        /* a copied line goes in above the current line */
         row_insert(E.cy, E.clip, (int)E.cliplen - 1);
         E.cy++;
         E.dirty = 1;
@@ -604,7 +705,6 @@ static void do_paste(void) {
     for (size_t i = 0; i < E.cliplen; i++) paste_byte((unsigned char)E.clip[i], &prev_cr);
 }
 
-/* text pasted by the terminal (Ctrl+Shift+V) arrives between ESC[200~ and ESC[201~ */
 static void paste_from_terminal(void) {
     int prev_cr = 0;
     for (;;) {
@@ -618,8 +718,6 @@ static void process_key(void) {
     int c = read_key();
     E.status[0] = '\0';
 
-    /* with everything selected, typing / deleting replaces the selection;
-       any movement key just cancels it */
     if (E.sel) {
         switch (c) {
             case CTRL_KEY('q'):
